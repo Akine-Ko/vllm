@@ -76,9 +76,6 @@ def route_pair(row, ordinal, phase):
 
 def server_arguments(namespace, producer, port, group):
     assert group in GROUPS
-    input_prefetch = os.environ.get("EC_STORE_INPUT_PREFETCH", "1")
-    if input_prefetch not in ("0", "1"):
-        raise ValueError("EC_STORE_INPUT_PREFETCH must be 0 or 1")
     extra = {"mooncake_protocol": "rdma"}
     if producer and group != "A":
         extra.update(
@@ -86,7 +83,6 @@ def server_arguments(namespace, producer, port, group):
             embedding_cache_prefix=namespace,
             store_cpu_buffer_bytes=BASELINE["store_cpu_buffer_bytes"],
             store_prefetch=BASELINE["store_prefetch"],
-            store_input_prefetch=input_prefetch == "1",
             store_prefetch_backend=BASELINE["store_prefetch_backend"],
             store_prefetch_workers=BASELINE["store_prefetch_workers"],
             store_prefetch_buffer_bytes=(

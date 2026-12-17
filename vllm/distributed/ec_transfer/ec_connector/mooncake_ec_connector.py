@@ -89,14 +89,6 @@ class ECMooncakeConnector(ECConnectorBase):
         assert self._scheduler is not None
         return self._scheduler.has_cache_item(identifier)
 
-    def on_request_received(self, request: Request) -> None:
-        assert self._scheduler is not None
-        self._scheduler.on_request_received(request)
-
-    def on_request_rejected(self, request: Request) -> None:
-        assert self._scheduler is not None
-        self._scheduler.on_request_rejected(request)
-
     def on_new_request(self, request: Request) -> None:
         assert self._scheduler is not None
         self._scheduler.on_new_request(request)

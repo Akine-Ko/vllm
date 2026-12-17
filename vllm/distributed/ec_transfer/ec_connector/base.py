@@ -260,17 +260,6 @@ class ECConnectorBase(ABC):
     # Scheduler-side methods
     # ==============================
 
-    def on_request_received(self, request: "Request") -> None:
-        """Submit optional read-ahead from the Engine input thread.
-
-        Implementations must not inspect or mutate Scheduler-owned state.
-        """
-        return
-
-    def on_request_rejected(self, request: "Request") -> None:
-        """Release read-ahead rejected before Scheduler admission."""
-        return
-
     def on_new_request(self, request: "Request") -> None:
         """Notify the connector after a new request is queued."""
         return
