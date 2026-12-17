@@ -15,6 +15,7 @@ import torch
 from vllm.logger import init_logger
 
 from .data import TensorSpec, make_embedding_key
+from .diagnostics import Diagnostics
 from .store_client import (
     EmbeddingStoreError,
     EmbeddingStoreOperationError,
@@ -29,6 +30,7 @@ class _StoreSave:
     tensor: torch.Tensor | None
     ready_event: torch.Event | None
     storage_ptr: int
+    diagnostic_id: int = 0
 
     def release(self) -> None:
         self.tensor = None
@@ -43,12 +45,10 @@ class MooncakeEmbeddingStoreBackend:
         store_client: MooncakeEmbeddingStoreClient,
         namespace: str,
         *,
-        max_pending_items: int,
         max_pending_bytes: int,
     ) -> None:
         self.store_client = store_client
         self.namespace = namespace
-        self.max_pending_items = max_pending_items
         self.max_pending_bytes = max_pending_bytes
         self._executor = ThreadPoolExecutor(
             max_workers=1,
@@ -57,15 +57,36 @@ class MooncakeEmbeddingStoreBackend:
         self._pending: dict[str, tuple[Future[None], _StoreSave]] = {}
         self._pending_storages: dict[int, tuple[torch.UntypedStorage, int]] = {}
         self._pending_lock = threading.Lock()
+        self._diagnostics = Diagnostics()
         self._pending_bytes = 0
         self._step_candidates: set[str] = set()
         self._closed = False
         self._fatal_error: BaseException | None = None
+        self._save_admission = dict.fromkeys((
+            "save_output_calls", "not_candidate", "enqueued", "non_contiguous",
+            "closed", "already_pending", "byte_limit",
+            "already_present", "put_completed", "high_water_pending_items",
+            "high_water_pending_bytes",
+        ), 0)
 
     def save_output(self, identifier: str, tensor: torch.Tensor) -> None:
-        if identifier in self._step_candidates:
-            self.reap()
-            self._enqueue_save(identifier, tensor)
+        with self._pending_lock:
+            self._save_admission["save_output_calls"] += 1
+            if identifier not in self._step_candidates:
+                self._save_admission["not_candidate"] += 1
+                return
+        self.reap()
+        self._enqueue_save(identifier, tensor)
+
+    def save_admission_stats(self) -> dict[str, int]:
+        """Cheap counters; no tensors, GPU copies, RPCs, or synchronization."""
+        with self._pending_lock:
+            return {
+                **self._save_admission,
+                "pending_items": len(self._pending),
+                "pending_bytes": self._pending_bytes,
+                "max_pending_bytes": self.max_pending_bytes,
+            }
 
     def prepare_saves(self, expected_tensors: Mapping[str, TensorSpec]) -> None:
         """Reap finished PUTs and select this step's outputs for publication."""
@@ -134,6 +155,8 @@ class MooncakeEmbeddingStoreBackend:
     def _enqueue_save(self, identifier: str, tensor: torch.Tensor) -> bool:
         """Admit contiguous outputs, charging each retained storage once."""
         if not tensor.is_contiguous():
+            with self._pending_lock:
+                self._save_admission["non_contiguous"] += 1
             return False
         storage = tensor.untyped_storage()
         storage_ptr = storage.data_ptr()
@@ -142,14 +165,16 @@ class MooncakeEmbeddingStoreBackend:
                 raise EmbeddingStoreError(
                     "Store publisher has failed"
                 ) from self._fatal_error
-            if self._closed or identifier in self._pending:
+            if self._closed:
+                self._save_admission["closed"] += 1
+                return False
+            if identifier in self._pending:
+                self._save_admission["already_pending"] += 1
                 return False
             _, ref_count = self._pending_storages.get(storage_ptr, (storage, 0))
             budget_bytes = 0 if ref_count else storage.nbytes()
-            if (
-                len(self._pending) >= self.max_pending_items
-                or self._pending_bytes + budget_bytes > self.max_pending_bytes
-            ):
+            if self._pending_bytes + budget_bytes > self.max_pending_bytes:
+                self._save_admission["byte_limit"] += 1
                 return False
             # Only admitted work creates an event. Runtime errors propagate.
             save = _StoreSave(
@@ -157,6 +182,8 @@ class MooncakeEmbeddingStoreBackend:
                 _record_tensor_ready_event(tensor),
                 storage_ptr,
             )
+            save.diagnostic_id = self._save_admission["enqueued"] + 1
+            self._diagnostics.event_ids(str(save.diagnostic_id), identifier, "put_queued_ns")
             future = self._executor.submit(
                 self._save, make_embedding_key(self.namespace, identifier), save
             )
@@ -164,18 +191,34 @@ class MooncakeEmbeddingStoreBackend:
             # Keep the storage alive until reaping so its address cannot be reused.
             self._pending_storages[storage_ptr] = (storage, ref_count + 1)
             self._pending_bytes += budget_bytes
+            self._save_admission["enqueued"] += 1
+            self._save_admission["high_water_pending_items"] = max(
+                self._save_admission["high_water_pending_items"], len(self._pending)
+            )
+            self._save_admission["high_water_pending_bytes"] = max(
+                self._save_admission["high_water_pending_bytes"], self._pending_bytes
+            )
         return True
 
     def _save(self, pool_key: str, save: _StoreSave) -> None:
+        identifier = pool_key.rsplit("@id:", 1)[-1]
+        self._diagnostics.event_ids(str(save.diagnostic_id), identifier, "save_started_ns")
         try:
             if self.store_client.exists(pool_key):
+                with self._pending_lock:
+                    self._save_admission["already_present"] += 1
                 return
             tensor = save.tensor
             assert tensor is not None
             if save.ready_event is not None:
                 save.ready_event.synchronize()
+            self._diagnostics.event_ids(str(save.diagnostic_id), identifier, "put_started_ns", nbytes=tensor.nbytes)
             self.store_client.put_tensor(pool_key, tensor)
+            self._diagnostics.event_ids(str(save.diagnostic_id), identifier, "put_done_ns", success=True)
+            with self._pending_lock:
+                self._save_admission["put_completed"] += 1
         except BaseException as error:
+            self._diagnostics.event_ids(str(save.diagnostic_id), identifier, "put_done_ns", success=False, error=str(error)[:256], error_code=getattr(error, "native_code", None))
             # Returned client frames can otherwise keep tensors via a Future's
             # traceback. Uncertain I/O owners remain retained by the client.
             traceback.clear_frames(error.__traceback__)

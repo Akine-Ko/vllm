@@ -15,10 +15,13 @@ from typing import Annotated, Any, Literal, TypeAlias, TypedDict, TypeVar
 import torch
 import torch.nn as nn
 from transformers import BatchFeature, PreTrainedConfig
-
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.inputs import MultiModalDataDict
+from vllm.model_executor.layers.fusion.mm_input_norm import (
+    FusedMMInputNorm,
+    IdentityInputNorm,
+)
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.auto_awq import AutoAWQConfig
 from vllm.model_executor.models.intern_vit import (
@@ -33,10 +36,12 @@ from vllm.multimodal.inputs import (
     MultiModalKwargsItems,
 )
 from vllm.multimodal.parse import (
+    DictEmbeddingItems,
     ImageEmbeddingItems,
     ImageProcessorItems,
     ImageSize,
     MultiModalDataItems,
+    MultiModalDataParser,
 )
 from vllm.multimodal.processing import (
     BaseDummyInputsBuilder,
@@ -48,6 +53,8 @@ from vllm.multimodal.processing import (
 )
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.processors.internvl import (
+    IMAGENET_MEAN,
+    IMAGENET_STD,
     InternVLChatImageProcessor,
     InternVLChatProcessor,
     InternVLChatVideoProcessor,
@@ -232,12 +239,19 @@ class BaseInternVLMultiModalProcessor(BaseMultiModalProcessor[_I]):
         # Since there may be extra tokens in the feature placeholders,
         # we need to pass the image token ID to the model to select the
         # tokens to merge from the vision encoder outputs
-        processed_data["image_token_id"] = torch.tensor(image_token_id)
+        if (
+            "image_num_patches" not in processed_data
+            or "pixel_values_flat" in processed_data
+            or "image_embeds" in processed_data
+        ):
+            processed_data["image_token_id"] = torch.tensor(image_token_id)
 
         return processed_data
 
     def _get_image_fields_config(self, hf_inputs: BatchFeature):
-        image_num_patches = hf_inputs.get("image_num_patches", torch.empty(0))
+        image_num_patches = hf_inputs.get("image_num_patches", torch.empty(0)).reshape(
+            -1
+        )
         num_images = len(image_num_patches)
 
         return dict(
@@ -279,10 +293,14 @@ class BaseInternVLMultiModalProcessor(BaseMultiModalProcessor[_I]):
 
         def get_replacement_internvl(item_idx: int):
             images = mm_items.get_items(
-                "image", (ImageEmbeddingItems, ImageProcessorItems)
+                "image", (ImageEmbeddingItems, ImageProcessorItems, DictEmbeddingItems)
             )
 
-            if isinstance(images, ImageEmbeddingItems):
+            if isinstance(images, DictEmbeddingItems):
+                feature_size = (
+                    image_num_patches[item_idx] * hf_processor.image_seq_length
+                )
+            elif isinstance(images, ImageEmbeddingItems):
                 feature_size = images.get_feature_size(item_idx)
             else:
                 assert isinstance(images, ImageProcessorItems)
@@ -319,8 +337,52 @@ class BaseInternVLMultiModalProcessor(BaseMultiModalProcessor[_I]):
         ]
 
 
+class InternVLDataParser(MultiModalDataParser):
+    embedding_fields = {
+        "image": {"image_embeds": "values", "image_num_patches": "metadata"},
+    }
+
+    def _parse_image_data(self, data):
+        if isinstance(data, dict):
+            counts = data.get("image_num_patches")
+            if counts is not None and counts.ndim == 2 and counts.shape[1] == 1:
+                counts = counts.reshape(-1)
+                data = {**data, "image_num_patches": counts}
+            if (
+                counts is None
+                or counts.ndim != 1
+                or counts.dtype
+                not in (
+                    torch.int32,
+                    torch.int64,
+                )
+                or not bool(torch.all(counts > 0))
+            ):
+                raise ValueError("image_num_patches must be a positive integer vector")
+            required, optional = self.embedding_field_sets("image")
+            return DictEmbeddingItems(
+                data,
+                modality="image",
+                required_fields=required,
+                optional_fields=optional,
+                fields_factory=lambda _: {
+                    "image_num_patches": MultiModalFieldConfig.batched(
+                        "image", keep_on_cpu=True
+                    ),
+                    "image_embeds": MultiModalFieldConfig.batched("image"),
+                },
+            )
+        return super()._parse_image_data(data)
+
+
 class InternVLProcessingInfo(BaseInternVLProcessingInfo):
     """InternVL ProcessingInfo extended for video processing."""
+
+    def get_data_parser(self) -> MultiModalDataParser:
+        return InternVLDataParser(
+            expected_hidden_size=self._get_expected_hidden_size(),
+            allow_missing_mm_embeddings=self.allow_missing_mm_embeddings,
+        )
 
     def get_image_processor(self, **kwargs):
         config = self.get_hf_config()
@@ -341,7 +403,8 @@ class InternVLProcessingInfo(BaseInternVLProcessingInfo):
 
         kwargs = self.ctx.get_merged_mm_kwargs(kwargs)
         return InternVLChatVideoProcessor(
-            image_size=kwargs.get("image_size", vision_config.image_size)
+            image_size=kwargs.get("image_size", vision_config.image_size),
+            do_normalize=kwargs.get("do_normalize", True),
         )
 
     @cached_property
@@ -553,6 +616,7 @@ class InternVLChatModel(
 ):
     supports_encoder_tp_data = True
     supports_tower_connector_lora = True
+    supports_mm_device_do_normalize = True
 
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix=dict.fromkeys(
@@ -603,6 +667,16 @@ class InternVLChatModel(
         self.ps_version = config.ps_version
 
         with self._mark_tower_model(vllm_config, {"image", "video"}):
+            self.input_norm = (
+                FusedMMInputNorm(
+                    image_mean=list(IMAGENET_MEAN),
+                    image_std=list(IMAGENET_STD),
+                    rescale_factor=1 / 255,
+                    layout="bchw",
+                )
+                if multimodal_config.mm_device_do_normalize
+                else IdentityInputNorm()
+            )
             self.vision_model = self._init_vision_model(
                 config,
                 quant_config=quant_config,
@@ -618,7 +692,6 @@ class InternVLChatModel(
             )
 
         self.img_context_token_id: int | None = None
-        self.video_context_token_id: int | None = None
 
         self.make_empty_intermediate_tensors = (
             self.language_model.make_empty_intermediate_tensors
@@ -691,6 +764,8 @@ class InternVLChatModel(
         return x
 
     def extract_feature(self, pixel_values: torch.Tensor) -> torch.Tensor:
+        dtype = self.vision_model.embeddings.patch_embedding.weight.dtype
+        pixel_values = self.input_norm(pixel_values, dtype)
         vit_embeds = self.vision_model(pixel_values=pixel_values)
         vit_embeds = vit_embeds[:, 1:, :]
 
@@ -758,7 +833,6 @@ class InternVLChatModel(
             video_token_id = video_token_id.flatten().unique().item()
 
         assert isinstance(video_token_id, int)
-        self.video_context_token_id = video_token_id
 
         if pixel_values_flat_video is not None:
             expected_h = expected_w = self.config.vision_config.image_size
@@ -1024,8 +1098,13 @@ class InternVLChatModel(
         total_tiles = max(token_budget // self.num_image_token, 1)
         image_size = self.config.vision_config.image_size
 
-        dummy_pixel_values = torch.randn(
-            total_tiles, 3, image_size, image_size, device=device, dtype=dtype
+        dummy_pixel_values = torch.zeros(
+            total_tiles,
+            3,
+            image_size,
+            image_size,
+            device=device,
+            dtype=self.input_norm.input_dtype or dtype,
         )
 
         return EncoderCudaGraphCaptureInputs(

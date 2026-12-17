@@ -1,0 +1,104 @@
+{
+  "source_report": "/home/akine/workspace/reports/cross-encoder-cache/REPORT.md:5120",
+  "source_runner": "ascend-ec-env-pass-v21-20261028/payload/benchmarks/cross_encoder_store/run_fixed_pool_case.sh",
+  "topology": "2E3PD-TP2",
+  "encoder_count": 2,
+  "pd_count": 3,
+  "original_model": "/nas/disk1/model_inference/Qwen3.6-35B-A3B",
+  "model_family": "Qwen3.6-35B-A3B",
+  "dtype": "bfloat16",
+  "quantization": null,
+  "served_model_name": "qwen3.6-35b-a3b",
+  "max_model_len": 98304,
+  "max_num_batched_tokens": 40960,
+  "max_num_seqs": 72,
+  "limit_mm_per_prompt": {
+    "image": 32,
+    "video": 0
+  },
+  "encoder_gpu_memory_utilization": 0.94,
+  "pd_gpu_memory_utilization": 0.94,
+  "client_max_tokens": 32,
+  "client_request_timeout": 1800,
+  "warmup": {
+    "concurrency": 16,
+    "client_processes": 8
+  },
+  "population": {
+    "concurrency": 8,
+    "client_processes": 1
+  },
+  "measurement": {
+    "concurrency": 72,
+    "client_processes": 8
+  },
+  "producer_staging_bytes": 3221225472,
+  "consumer_buffer_bytes": 3221225472,
+  "store_global_segment_size": "8GB",
+  "store_local_buffer_size": "512MB",
+  "store_max_pending_bytes": 4294967296,
+  "store_cpu_buffer_bytes": 3221225472,
+  "start_timeout_seconds": 3600,
+  "store_drain_timeout_seconds": 1800,
+  "routing": "population owner-swapping with2E; replay uses opposite E; PD=ordinal%3",
+  "differences_from_ascend_run": [
+    "Original unquantized BF16 Qwen3.6-35B-A3B, eight H800; E TP1 and PD TP2.",
+    "GPU0,1 Encoders; PD pairs2,3 /4,5 /6,7; all RDMAmlx5_6.",
+    "Context98304; 1050 real disjoint measurement requests, 4581 unique images, estimated BF16 payload12.764740GiB.",
+    "A+C, two1050-request replays, source images not resized/reencoded; unchanged single-object GET and memfd scheduler prefetch."
+  ],
+  "load_generator": "vllm bench serve",
+  "batch_invariant": false,
+  "bench_num_warmups": 0,
+  "bench_ready_check_timeout_sec": 0,
+  "pd_embedding_only": false,
+  "encoder_cuda_graph": true,
+  "pd_cuda_graph": true,
+  "default_gpus": "0,1,2,3,4,5,6,7",
+  "pd_skip_mm_profiling": false,
+  "pd_image_limit": 32,
+  "transfer_protocol": "rdma",
+  "rdma_device": "mlx5_6",
+  "ssd_restore_buffer_bytes": 3221225472,
+  "observation_mode": "summary-only",
+  "embedding_digest_validation_performed": false,
+  "native_ssd_prefetch": false,
+  "mm_processor_cache_gb": 0.3,
+  "store_prefetch": true,
+  "store_prefetch_buffer_bytes": 2147483648,
+  "store_prefetch_workers": 4,
+  "encoder_tp": 1,
+  "pd_tp": 2,
+  "store_prefetch_backend": "memfd",
+  "measurement_requests": 1050,
+  "measurement_unique_images": 4581,
+  "measurement_embedding_bytes": 13706035200,
+  "encoder_api_server_count": 2,
+  "pd_api_server_count": 1,
+  "differences_from_large_1216": [
+    "Two independent API processes per E; one API process per PD.",
+    "Upstream automatically uses processor-only MM cache for multi-API E; 0.3GiB per API unchanged.",
+    "Same dataset/context, two E engines, three PD engines, GPUs and Store/memfd overlays."
+  ],
+  "replay_count": 3,
+  "groups_requested": [
+    "A",
+    "B",
+    "C"
+  ],
+  "gpu_event_timing": false,
+  "detailed_restore_timing": false,
+  "periodic_metrics_scrape": false,
+  "frontend_retained_timings": [
+    "mm_queue",
+    "mm_execute"
+  ],
+  "scheduler_completed_miss_fastpath": true,
+  "default_groups": [
+    "A",
+    "B",
+    "C"
+  ],
+  "early_completed_miss": true,
+  "final_candidate": true
+}

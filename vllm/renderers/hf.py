@@ -61,7 +61,7 @@ from vllm.transformers_utils.processor import cached_get_processor
 from vllm.utils.async_utils import make_async
 from vllm.utils.func_utils import supports_kw
 
-from .base import BaseRenderer
+from .base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS, BaseRenderer
 from .inputs.preprocess import parse_dec_only_prompt
 
 if TYPE_CHECKING:
@@ -1070,9 +1070,7 @@ def tokenize_prompt(
     """Tokenize text, preserving an optional mask for truncated echoes."""
     # The mask identifies truncated text inputs even when no tokens were added.
     want_special_tokens_mask = (
-        params.needs_detokenization
-        and params.truncate_prompt_tokens is not None
-        and params.truncation_side is not None
+        params.needs_detokenization and params.truncate_prompt_tokens is not None
     )
     kwargs = params.get_encode_kwargs()
     if want_offsets:
@@ -1157,6 +1155,20 @@ class BaseHfRenderer(BaseRenderer[_T]):
 
 
 class HfRenderer(BaseHfRenderer[HfTokenizer]):
+    _server_owned_chat_template_kwargs = HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
+
+    def resolve_chat_template(
+        self, tools: list[dict[str, Any]] | None = None
+    ) -> str | None:
+        """Resolve the configured HF template for the given tool definitions."""
+        config = self.chat_template_config
+        return resolve_chat_template(
+            self.get_tokenizer(),
+            config.chat_template if config is not None else None,
+            tools,
+            model_config=self.model_config,
+        )
+
     def __init__(
         self,
         config: VllmConfig,
@@ -1359,13 +1371,15 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
                 _ensure_prompt_embeds_placeholder_token(tokenizer)
             )
 
-        conversation, mm_data, mm_uuids = await parse_chat_messages_async(
-            messages,
-            model_config,
-            content_format=self._resolve_content_format(params),
-            media_io_kwargs=params.media_io_kwargs,
-            mm_processor_kwargs=params.mm_processor_kwargs,
-        )
+        from frontend_observation import stage
+        with stage("media"):
+            conversation, mm_data, mm_uuids = await parse_chat_messages_async(
+                messages,
+                model_config,
+                content_format=self._resolve_content_format(params),
+                media_io_kwargs=params.media_io_kwargs,
+                mm_processor_kwargs=params.mm_processor_kwargs,
+            )
 
         prompt_embeds_tensors: list[torch.Tensor] | None = None
         if mm_data is not None and "prompt_embeds" in mm_data:
@@ -1401,14 +1415,15 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
                 logger.warning_once(_TOKENIZE_OVERRIDE_WARNING)
             chat_template_kwargs["tokenize"] = True
 
-        prompt_raw = await self._render_with_timeout(
-            self._apply_chat_template_async(
-                model_config,
-                tokenizer,
-                conversation,
-                **chat_template_kwargs,
+        with stage("template"):
+            prompt_raw = await self._render_with_timeout(
+                self._apply_chat_template_async(
+                    model_config,
+                    tokenizer,
+                    conversation,
+                    **chat_template_kwargs,
+                )
             )
-        )
 
         # NOTE: use_unified_vision_chunk is currently specific to Kimi-K2.5
         # model which uses unified vision chunks for both images and videos.

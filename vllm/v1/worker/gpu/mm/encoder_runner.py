@@ -132,11 +132,32 @@ class EncoderRunner:
 
         logger.info_once(
             "Encoder cache will be initialized with a budget of %s tokens, "
-            "and profiled with %s %s items of the maximum feature size.",
+            "and profiled with %s %s items.",
             encoder_budget,
             max_mm_items_per_batch,
             dummy_modality,
         )
+
+        if single_input := budget.get_dummy_encoder_profile_single_input(
+            dummy_mm_inputs
+        ):
+            logger.info_once(
+                "Encoder profiling also runs one %s item that fills the budget "
+                "of %s tokens.",
+                dummy_modality,
+                encoder_budget,
+            )
+            self.execute_mm_encoder(single_input)
+
+        for modality_inputs in budget.get_dummy_encoder_profile_modality_inputs(
+            dummy_mm_inputs
+        ):
+            logger.info_once(
+                "Encoder profiling also runs %s %s items.",
+                len(modality_inputs),
+                modality_inputs[0][0],
+            )
+            self.execute_mm_encoder(modality_inputs)
 
         dummy_encoder_outputs = self.execute_mm_encoder(dummy_mm_inputs)
 
@@ -168,9 +189,15 @@ class EncoderRunner:
         # batches as possible. The returned outputs are restored to input order.
         order = sorted(range(len(mm_kwargs)), key=lambda i: mm_kwargs[i][0])
         encoder_outputs: list[torch.Tensor] = []
+        observer = getattr(self, "_ec_gpu_observation", None)
+        batch_offset = 0
+        staging_started_ns = time.monotonic_ns() if observer is not None else None
         for modality, num_items, mm_kwargs_batch in group_and_batch_mm_kwargs(
             [mm_kwargs[i] for i in order], device=self.device, pin_memory=PIN_MEMORY
         ):
+            if observer is not None:
+                observer.begin_batch(order[batch_offset:batch_offset + num_items], modality, mm_kwargs_batch, staging_started_ns)
+            batch_offset += num_items
             cg_manager = self.cudagraph_manager
             cudagraph_output = (
                 cg_manager.execute(mm_kwargs_batch)
@@ -182,9 +209,14 @@ class EncoderRunner:
             batch_outputs = (
                 cudagraph_output
                 if cudagraph_output is not None
+                else observer.forward("eager_embed_multimodal", lambda: self.model.embed_multimodal(**mm_kwargs_batch))
+                if observer is not None
                 else self.model.embed_multimodal(**mm_kwargs_batch)
             )
             sanity_check_mm_encoder_outputs(batch_outputs, expected_num_items=num_items)
+            if observer is not None:
+                observer.end_batch(batch_outputs)
+                staging_started_ns = time.monotonic_ns()
             encoder_outputs.extend(batch_outputs)
         return [encoder_outputs[i] for i in np.argsort(order)]
 
@@ -258,6 +290,9 @@ class EncoderRunner:
 
             cur_query_start = query_start[i]
             cur_query_end = query_end[i]
+            # An idle PCP rank can retain a request with no local tokens.
+            if cur_query_start == cur_query_end:
+                continue
 
             mm_features = self.encoder_cache.mm_features[req_id]
             lo, hi = get_mm_features_in_window(

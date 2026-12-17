@@ -640,10 +640,25 @@ class EncoderCudaGraphManager:
             else:
                 self._get_padding_logic(self.config, key)(buf, src)
 
-        graph_meta.graph.replay()
+        observer = getattr(self, "_ec_gpu_observation", None)
+        if observer is None:
+            graph_meta.graph.replay()
+        else:
+            observer.forward("graph_replay", graph_meta.graph.replay,
+                             path=path, capture_tokens=token_budget)
 
         self.graph_hits += num_items
         return graph_meta.output_buffer
+
+    def _ec_observed_eager(self, mm_kwargs, path):
+        observer = getattr(self, "_ec_gpu_observation", None)
+        if observer is None:
+            return self.model.encoder_eager_forward(mm_kwargs, path=path)
+        return observer.forward(
+            "eager_encoder_forward",
+            lambda: self.model.encoder_eager_forward(mm_kwargs, path=path),
+            path=path,
+        )
 
     def _execute_local(
         self,
@@ -684,9 +699,7 @@ class EncoderCudaGraphManager:
         for path, token_budget in path_budgets.items():
             if token_budget is None:
                 with torch.inference_mode():
-                    output = self.model.encoder_eager_forward(
-                        batch_mm_kwargs, path=path
-                    )
+                    output = self._ec_observed_eager(batch_mm_kwargs, path)
             else:
                 graph_output = self._run_budget_graph(
                     batch_mm_kwargs,
@@ -696,9 +709,7 @@ class EncoderCudaGraphManager:
                 )
                 if graph_output is None:
                     with torch.inference_mode():
-                        output = self.model.encoder_eager_forward(
-                            batch_mm_kwargs, path=path
-                        )
+                        output = self._ec_observed_eager(batch_mm_kwargs, path)
                 else:
                     output = graph_output
             graph_outputs[path] = output
