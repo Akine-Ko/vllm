@@ -77,6 +77,7 @@ class MooncakeECConfig:
     store_prefetch_buffer_bytes: int = 0
     store_prefetch_workers: int = 4
     store_prefetch_backend: str = "worker"
+    store_input_prefetch: bool = False
 
     @classmethod
     def from_vllm_config(cls, vllm_config: VllmConfig) -> MooncakeECConfig:
@@ -137,6 +138,11 @@ class MooncakeECConfig:
             raise ValueError("store_prefetch must be a boolean")
         if prefetch and not shared_reuse:
             raise ValueError("store_prefetch requires cross_encoder_cache")
+        input_prefetch = get("store_input_prefetch", False)
+        if not isinstance(input_prefetch, bool):
+            raise ValueError("store_input_prefetch must be a boolean")
+        if input_prefetch and (not prefetch or prefetch_backend != "memfd"):
+            raise ValueError("store_input_prefetch requires memfd Store prefetch")
         prefetch_buffer_bytes = get(
             "store_prefetch_buffer_bytes", read_buffer_bytes // 2 if prefetch else 0
         )
@@ -191,6 +197,7 @@ class MooncakeECConfig:
                 "store_max_pending_bytes", get("store_max_pending_bytes", 2 * 1024**3)
             ),
             store_prefetch_backend=prefetch_backend,
+            store_input_prefetch=input_prefetch,
             store_prefetch_workers=_positive_int(
                 "store_prefetch_workers", get("store_prefetch_workers", 4)
             ),

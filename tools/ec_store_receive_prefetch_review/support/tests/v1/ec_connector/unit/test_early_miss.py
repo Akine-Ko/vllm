@@ -54,9 +54,10 @@ def test_active_or_exceptional_get_is_not_a_negative():
 from tests.v1.ec_connector.unit.test_cross_encoder_cache import store_admission_scheduler  # noqa: F401
 
 
+@pytest.mark.parametrize("from_input", [False, True])
 @pytest.mark.parametrize("identifiers", [["missing"], ["missing", "other-missing"]])
 def test_real_connector_admits_completed_misses_without_reserving(
-    store_admission_scheduler, identifiers,  # noqa: F811 - pytest fixture injection
+    store_admission_scheduler, identifiers, from_input,  # noqa: F811 - pytest fixture injection
 ):
     from tests.v1.ec_connector.unit.test_cross_encoder_cache import _store_request, _empty_store_step
     scheduler, manager = store_admission_scheduler
@@ -65,6 +66,11 @@ def test_real_connector_admits_completed_misses_without_reserving(
     scheduler._memfd_prefetch = True
     scheduler._prefetch_buffer_bytes = 320
     request = _store_request("R", {key: SPEC for key in identifiers})
+    if from_input:
+        scheduler._input_prefetch = True
+        scheduler.on_request_received(request)
+        wait(lambda: pool.stats()["active_reads"] == 0)
+        assert pool.stats()["input_prefetch_requests"] == 1
     scheduler.on_new_request(request)
     wait(lambda: pool.stats()["active_reads"] == 0)
     assert scheduler.ensure_cache_available(request, 0)

@@ -89,6 +89,7 @@ class ECMooncakeScheduler:
             else 0
         )
         self._scheduler_prefetch = None
+        self._input_prefetch = config.store_input_prefetch
         self._memfd_prefetch = config.store_prefetch_backend == "memfd" and bool(self._prefetch_buffer_bytes)
         self._shared_pool_bytes = config.store_read_buffer_bytes
         self._store_candidates: list[tuple[str, str, TensorSpec]] = []
@@ -400,6 +401,28 @@ class ECMooncakeScheduler:
             if item.get("mm_hash") == mm_hash and item.get("transfer_id"):
                 return str(item["transfer_id"])
         return None
+
+    def on_request_received(self, request: Any) -> None:
+        if (not self._input_prefetch or not self._memfd_prefetch
+                or getattr(request, "resumable", False)
+                or getattr(request, "abort_immediately", False)):
+            return
+        outputs = {}
+        for index, feature in enumerate(request.mm_features or []):
+            if feature.modality != "image":
+                continue
+            if (feature.mm_position.offset + feature.mm_position.length
+                    <= request.num_computed_tokens):
+                continue
+            output = self._encoder_output_spec(request, index)
+            if output.nbytes + 24 <= self._prefetch_buffer_bytes:
+                outputs[feature.identifier] = output
+        if outputs:
+            self._scheduler_prefetch.add_from_input(request.request_id, outputs)
+
+    def on_request_rejected(self, request: Any) -> None:
+        if self._input_prefetch and self._memfd_prefetch:
+            self._scheduler_prefetch.cancel(request.request_id)
 
     def on_new_request(self, request: Any) -> None:
         if not self._prefetch_buffer_bytes:

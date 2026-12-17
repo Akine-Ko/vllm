@@ -1348,6 +1348,9 @@ class EngineCore:
             # grammar compilation is async. Scheduler always checks grammar
             # compilation status before scheduling request.
             self.structured_output_manager.grammar_init(req)
+        ec_connector = self.scheduler.get_ec_connector()
+        if ec_connector is not None:
+            ec_connector.on_request_received(req)
         return req, request.current_wave
 
     def _eep_scale_up_before_kv_init(self):
@@ -2061,6 +2064,9 @@ class EngineCoreProc(EngineCore):
         elif request_type == EngineCoreRequestType.ADD:
             req, request_wave = request
             if self._reject_add_in_shutdown(req) or self._reject_add_while_paused(req):
+                ec_connector = self.scheduler.get_ec_connector()
+                if ec_connector is not None:
+                    ec_connector.on_request_rejected(req)
                 return
             self.add_request(req, request_wave)
         elif request_type == EngineCoreRequestType.ABORT:

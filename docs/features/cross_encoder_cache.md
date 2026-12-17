@@ -107,3 +107,22 @@ must consistently identify the same input; see [cached inputs](multimodal_inputs
   eviction and resilience to Store failures depend on the Store deployment.
 - The `protocol:v3` namespace isolates the compact embedding format from older
   cache objects. Encoders using different format versions do not share hits.
+
+
+## Experimental receive-thread Store prefetch
+
+With memfd Store prefetch enabled, `store_input_prefetch: true` submits
+payload GETs after the Engine input thread parses the request, before the
+main thread admits it to the Scheduler. The default is `false`; enabling
+it requires `store_prefetch: true` and `store_prefetch_backend: "memfd"`.
+
+The input thread submits bounded background reads without waiting for
+network completion. The Scheduler still owns admission and GPU cache
+allocation. Completed all-miss requests can use the existing early miss
+path; hits retain the memfd loading and H2D acknowledgement lifecycle.
+Capacity pressure, incomplete reads, and mixed hit/miss groups can still
+defer admission. This does not overlap API image preprocessing, which has
+already completed when the Engine receives the request.
+
+This review candidate has offline CPU validation only. Device latency
+improvements have not been established.

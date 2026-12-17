@@ -400,3 +400,98 @@ def test_actual_scheduler_shared_metadata_and_completion(monkeypatch):
         loader.shutdown()
         scheduler.close()
         loader_client.close()
+
+
+def test_input_prefetch_finishes_before_scheduler_and_does_not_repeat_get():
+    """An input-thread miss is ready when the busy main thread admits it."""
+    pool, _, _ = make_pool()
+    try:
+        receiver = threading.Thread(target=pool.add_from_input,
+                                    args=("early", {"absent": SPEC}))
+        receiver.start()
+        receiver.join(2)
+        assert not receiver.is_alive()
+        wait(lambda: pool.stats()["misses"] == 1)
+        pool.add("early", {"absent": SPEC})
+        assert pool.arena.consume_completed_misses("early", {"absent": SPEC})
+        assert pool.stats()["submitted"] == 1
+        assert pool.stats()["input_prefetch_requests"] == 1
+        pool.request_finished("early")
+        assert pool.stats()["queued_request_metadata_bytes"] == 0
+    finally:
+        pool.close()
+
+
+def test_input_prefetch_cancel_retains_inflight_range_until_get_finishes():
+    """Cancellation cannot recycle a range still being written by native GET."""
+    pool, _, _ = make_pool()
+    entered, release = threading.Event(), threading.Event()
+    original = pool.arena._read
+    def blocked(spec):
+        entered.set()
+        assert release.wait(5)
+        return original(spec)
+    pool.arena._read = blocked
+    try:
+        pool.add_from_input("rejected", {"absent": SPEC})
+        assert entered.wait(2)
+        pool.cancel("rejected")
+        assert pool.stats()["active_reads"] == 1
+        assert pool.stats()["queued_request_metadata_bytes"] == 0
+        release.set()
+        wait(lambda: pool.stats()["active_reads"] == 0)
+        pool.arena.cancel_request("rejected")
+        assert pool.stats()["retained_bytes"] == 0
+    finally:
+        release.set()
+        pool.close()
+
+
+@pytest.mark.parametrize("identifier", ["a", "absent"])
+def test_input_prefetch_duplicate_notifications_submit_once(identifier):
+    pool, _, _ = make_pool()
+    try:
+        threads = [threading.Thread(target=pool.add_from_input,
+                   args=("same", {identifier: SPEC})) for _ in range(8)]
+        for thread in threads: thread.start()
+        for thread in threads: thread.join(2)
+        assert not any(thread.is_alive() for thread in threads)
+        pool.add("same", {identifier: SPEC})
+        assert pool.stats()["submitted"] == 1
+        assert pool.stats()["input_prefetch_requests"] == 1
+        pool.cancel("same")
+    finally:
+        pool.close()
+
+
+def test_input_prefetch_metadata_limit_falls_back_to_formal_read():
+    pool, _, _ = make_pool()
+    try:
+        pool._metadata_limit = 1
+        pool.add_from_input("limited", {"absent": SPEC})
+        assert pool.stats()["submitted"] == 0
+        spec = StoreLoadSpec("absent", SPEC, 0, "limited")
+        wait(lambda: pool.ready("fallback", spec))
+        shared = pool.dispatch({"fallback": spec})
+        assert not shared["fallback"].success
+        pool.complete({"fallback": False}, set())
+    finally:
+        pool.close()
+
+
+def test_input_prefetch_mixed_group_preserves_hit_payload_and_miss():
+    pool, _, tensor = make_pool()
+    try:
+        pool.add_from_input("mixed", {"a": SPEC, "absent": SPEC})
+        wait(lambda: pool.stats()["active_reads"] == 0)
+        assert not pool.arena.consume_completed_misses(
+            "mixed", {"a": SPEC, "absent": SPEC})
+        for identifier in ["a", "absent"]:
+            spec = StoreLoadSpec(identifier, SPEC, 0, "mixed")
+            wait(lambda: pool.ready(identifier, spec))
+            load = pool.dispatch({identifier: spec})[identifier]
+            assert load.success == (identifier == "a")
+            pool.complete({identifier: load.success}, {identifier} if load.success else set())
+        pool.cancel("mixed")
+    finally:
+        pool.close()

@@ -5,6 +5,8 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+import threading
+from functools import wraps
 import time
 
 import torch
@@ -18,6 +20,14 @@ from .store_client import (
     MooncakeEmbeddingStoreClient,
     create_mooncake_embedding_prefetch_client,
 )
+
+
+def _metadata_serialized(method):
+    @wraps(method)
+    def locked(self, *args, **kwargs):
+        with self._metadata_lock:
+            return method(self, *args, **kwargs)
+    return locked
 
 
 @dataclass(frozen=True)
@@ -56,6 +66,9 @@ class MemfdSchedulerPrefetch(SchedulerEmbeddingPrefetch):
         self._demand_executor = ThreadPoolExecutor(
             max_workers=4, thread_name_prefix="ec-memfd-demand"
         )
+        self._metadata_lock = threading.RLock()
+        self._accepting_inputs = True
+        self._input_submitted = 0
         self._request_sizes = {}
         self._metadata_bytes = 0
         self._metadata_limit = 64 * 1024**2
@@ -80,10 +93,22 @@ class MemfdSchedulerPrefetch(SchedulerEmbeddingPrefetch):
             )
             raise
 
+    @_metadata_serialized
+    def add_from_input(self, request_id, outputs):
+        """Submit to the bounded arena without touching Scheduler-owned leases."""
+        if self._add_locked(request_id, outputs, ()):
+            self._input_submitted += 1
+
+    @_metadata_serialized
     def add(self, request_id, outputs):
+        return self._add_locked(request_id, outputs, {
+            lease.spec.identifier for lease in self._normal_loads.values()
+        })
+
+    def _add_locked(self, request_id, outputs, skip_identifiers):
         import json
 
-        if request_id in self._request_sizes:
+        if not self._accepting_inputs or request_id in self._request_sizes:
             return
         size = len(
             json.dumps({k: [v.shape, v.dtype, v.nbytes] for k, v in outputs.items()})
@@ -105,12 +130,11 @@ class MemfdSchedulerPrefetch(SchedulerEmbeddingPrefetch):
         self.arena.enqueue_request(
             request_id,
             outputs,
-            skip_identifiers={
-                lease.spec.identifier for lease in self._normal_loads.values()
-            },
+            skip_identifiers=skip_identifiers,
         )
         self._request_sizes[request_id] = size
         self._metadata_bytes += size
+        return True
 
     def ready(self, load_id, spec):
         self._diagnostics.event(spec, "formal_arrived_ns")
@@ -176,15 +200,18 @@ class MemfdSchedulerPrefetch(SchedulerEmbeddingPrefetch):
     def cancel(self, request_id):
         self.request_finished(request_id)
 
+    @_metadata_serialized
     def request_finished(self, request_id):
         self.arena.cancel_request(request_id)
         self._metadata_bytes -= self._request_sizes.pop(request_id, 0)
         self._fallbacks = {pair for pair in self._fallbacks if pair[0] != request_id}
 
+    @_metadata_serialized
     def stats(self):
         result = {
             **super().stats(),
             "memfd_shared": 1,
+            "input_prefetch_requests": self._input_submitted,
             "scheduler_miss_fastpath": self._scheduler_miss_fastpath_count,
             "worker_side": 0,
             "metadata_backpressure": self._metadata_backpressure,
@@ -205,12 +232,18 @@ class MemfdSchedulerPrefetch(SchedulerEmbeddingPrefetch):
             )
         )
 
+    @_metadata_serialized
     def reset(self):
         super().reset()
         self._request_sizes.clear()
         self._metadata_bytes = 0
         self._last_export_active = 0
         self._diagnostics.next_epoch()
+
+    @_metadata_serialized
+    def close(self):
+        self._accepting_inputs = False
+        return super().close()
 
 
 class MemfdReader:
